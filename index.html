@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>H₂O Molecular Simulation</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    background: #03070f;
+    color: #b8d4f0;
+    font-family: ui-monospace, 'Cascadia Code', 'Courier New', monospace;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 20px 16px;
+    gap: 14px;
+  }
+
+  h1 {
+    font-size: 20px;
+    font-weight: 400;
+    color: #55aaee;
+    letter-spacing: 4px;
+    text-transform: uppercase;
+  }
+
+  canvas#sim {
+    border-radius: 8px;
+    box-shadow: 0 0 40px rgba(20,80,160,0.4), 0 0 0 1px rgba(80,160,255,0.12);
+    max-width: 100%;
+  }
+
+  .panel {
+    display: flex;
+    gap: 28px;
+    align-items: flex-start;
+    flex-wrap: wrap;
+    justify-content: center;
+    width: 100%;
+    max-width: 780px;
+  }
+
+  .ctrl {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    flex: 1;
+    min-width: 160px;
+  }
+
+  label {
+    font-size: 10px;
+    letter-spacing: 2px;
+    color: #3d6699;
+    text-transform: uppercase;
+  }
+
+  input[type=range] {
+    width: 100%;
+    accent-color: #2288ff;
+    cursor: pointer;
+  }
+
+  .val { font-size: 13px; color: #77bbee; }
+
+  button {
+    background: #080f1e;
+    color: #55aaee;
+    border: 1px solid #1a3a6a;
+    padding: 6px 20px;
+    font-family: inherit;
+    font-size: 11px;
+    letter-spacing: 2px;
+    cursor: pointer;
+    border-radius: 4px;
+    text-transform: uppercase;
+    transition: background 0.15s;
+  }
+  button:hover { background: #0d2040; }
+
+  .legend {
+    display: flex;
+    gap: 22px;
+    font-size: 11px;
+    color: #3d6699;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+  .leg { display: flex; align-items: center; gap: 7px; }
+  .dash-line { width: 22px; border-top: 2px dashed rgba(70,190,255,0.7); }
+
+  #stats {
+    font-size: 11px;
+    color: #2d5580;
+    letter-spacing: 2px;
+    text-transform: uppercase;
+  }
+</style>
+</head>
+<body>
+
+<h1>H₂O Molecular Simulation</h1>
+<canvas id="sim"></canvas>
+
+<div class="panel">
+  <div class="ctrl">
+    <label>Temperature</label>
+    <input type="range" id="sliderT" min="1" max="100" value="35">
+    <div class="val" id="lblT">Water · 35</div>
+  </div>
+  <div class="ctrl">
+    <label>Molecules</label>
+    <input type="range" id="sliderN" min="5" max="50" value="28">
+    <div class="val" id="lblN">28</div>
+  </div>
+  <div class="ctrl" style="justify-content:flex-end;padding-top:18px;">
+    <button id="btnPause">Pause</button>
+  </div>
+</div>
+
+<div class="legend">
+  <div class="leg">
+    <canvas id="swO" width="12" height="12" style="border-radius:50%"></canvas>
+    Oxygen (O, δ−)
+  </div>
+  <div class="leg">
+    <canvas id="swH" width="12" height="12" style="border-radius:50%"></canvas>
+    Hydrogen (H, δ+)
+  </div>
+  <div class="leg">
+    <div class="dash-line"></div>
+    Hydrogen Bond
+  </div>
+</div>
+
+<div id="stats">H-bonds: — · Phase: —</div>
+
+<script>
+// ─── Constants ────────────────────────────────────────────────────────────────
+const W   = 760;
+const H   = 500;
+const O_R = 11;                          // oxygen atom radius (px)
+const H_R =  7;                          // hydrogen atom radius (px)
+const BL  = 22;                          // O-H covalent bond length (px)
+const HA  = 52.25 * Math.PI / 180;       // half of 104.5° bond angle
+const CR  = 34;                          // molecular collision radius
+const WALL = CR + 2;
+const HB_MAX = 56;                       // max H···O distance for H-bond display
+
+// ─── Canvas setup ─────────────────────────────────────────────────────────────
+const canvas = document.getElementById('sim');
+const ctx = canvas.getContext('2d');
+canvas.width = W;
+canvas.height = H;
+
+// Swatch legend icons
+;(function drawSwatches() {
+  function sw(id, c0, c1) {
+    const g = document.getElementById(id).getContext('2d');
+    const gr = g.createRadialGradient(3,3,1,6,6,6);
+    gr.addColorStop(0, c0); gr.addColorStop(1, c1);
+    g.fillStyle = gr;
+    g.beginPath(); g.arc(6,6,5,0,Math.PI*2); g.fill();
+  }
+  sw('swO', '#ff9999', '#cc1111');
+  sw('swH', '#ffffff', '#88aaff');
+})();
+
+// ─── State ────────────────────────────────────────────────────────────────────
+let T       = 35;      // temperature 1–100
+let N       = 28;      // target molecule count
+let paused  = false;
+let mols    = [];
+let frame   = 0;
+let lastTs  = 0;
+
+// ─── Molecule class ───────────────────────────────────────────────────────────
+class Mol {
+  constructor(x, y) {
+    this.x = x;
+    this.y = y;
+    this.θ = Math.random() * Math.PI * 2;
+    this.ω = (Math.random() - 0.5) * 0.04;
+    const spd = baseSpeed(T);
+    const dir = Math.random() * Math.PI * 2;
+    this.vx = Math.cos(dir) * spd;
+    this.vy = Math.sin(dir) * spd;
+  }
+
+  // Returns absolute positions of O, H1, H2 atoms
+  atoms() {
+    const { x, y, θ } = this;
+    return {
+      O:  { x,                          y                           },
+      H1: { x: x + BL*Math.cos(θ+HA),  y: y + BL*Math.sin(θ+HA)  },
+      H2: { x: x + BL*Math.cos(θ-HA),  y: y + BL*Math.sin(θ-HA)  }
+    };
+  }
+
+  step(dt) {
+    this.x += this.vx * dt;
+    this.y += this.vy * dt;
+    this.θ += this.ω  * dt;
+
+    // Wall reflections
+    if (this.x < WALL)     { this.x = WALL;     this.vx =  Math.abs(this.vx); }
+    if (this.x > W - WALL) { this.x = W - WALL; this.vx = -Math.abs(this.vx); }
+    if (this.y < WALL)     { this.y = WALL;      this.vy =  Math.abs(this.vy); }
+    if (this.y > H - WALL) { this.y = H - WALL;  this.vy = -Math.abs(this.vy); }
+  }
+
+  draw() {
+    const { O, H1, H2 } = this.atoms();
+
+    // Covalent bonds
+    ctx.beginPath();
+    ctx.strokeStyle = 'rgba(110, 140, 210, 0.65)';
+    ctx.lineWidth = 2;
+    ctx.moveTo(O.x, O.y); ctx.lineTo(H1.x, H1.y);
+    ctx.moveTo(O.x, O.y); ctx.lineTo(H2.x, H2.y);
+    ctx.stroke();
+
+    // H atoms (positive partial charge → light blue/white)
+    for (const p of [H1, H2]) {
+      const g = ctx.createRadialGradient(p.x-2, p.y-2, 1, p.x, p.y, H_R);
+      g.addColorStop(0, '#ffffff');
+      g.addColorStop(1, '#88aaff');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, H_R, 0, Math.PI*2);
+      ctx.fill();
+    }
+
+    // O atom (negative partial charge → red, with glow)
+    ctx.shadowColor = '#ff2200';
+    ctx.shadowBlur  = 12;
+    const og = ctx.createRadialGradient(O.x-3, O.y-3, 1, O.x, O.y, O_R);
+    og.addColorStop(0,   '#ffbbbb');
+    og.addColorStop(0.5, '#ee2222');
+    og.addColorStop(1,   '#880000');
+    ctx.fillStyle = og;
+    ctx.beginPath();
+    ctx.arc(O.x, O.y, O_R, 0, Math.PI*2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+  }
+}
+
+// ─── Physics helpers ──────────────────────────────────────────────────────────
+function baseSpeed(t) {
+  // RMS speed proportional to temperature; ~1 px/frame at T=1, ~7.5 at T=100
+  return 0.5 + t * 0.07;
+}
+
+function collide() {
+  for (let i = 0; i < mols.length; i++) {
+    for (let j = i+1; j < mols.length; j++) {
+      const a = mols[i], b = mols[j];
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const d2 = dx*dx + dy*dy;
+      const md = 2 * CR;
+      if (d2 >= md*md || d2 < 0.01) continue;
+
+      const d  = Math.sqrt(d2);
+      const nx = dx/d, ny = dy/d;
+
+      // Relative velocity along collision normal
+      const dvn = (b.vx-a.vx)*nx + (b.vy-a.vy)*ny;
+
+      if (dvn < 0) {
+        // Slightly inelastic impulse (0.92 restitution)
+        const imp = dvn * 0.96;
+        a.vx += imp*nx; a.vy += imp*ny;
+        b.vx -= imp*nx; b.vy -= imp*ny;
+        // Spin coupling
+        const spin = dvn * 0.02;
+        a.ω += spin; b.ω -= spin;
+      }
+
+      // Positional correction — push apart
+      const ov = (md - d) * 0.51;
+      a.x -= ov*nx; a.y -= ov*ny;
+      b.x += ov*nx; b.y += ov*ny;
+    }
+  }
+}
+
+function thermostat() {
+  // Velocity-rescaling thermostat
+  const tgt = baseSpeed(T);
+  let ke = 0;
+  for (const m of mols) ke += m.vx*m.vx + m.vy*m.vy;
+  const rms = Math.sqrt(ke / mols.length);
+
+  if (rms < 0.01) {
+    for (const m of mols) {
+      const d = Math.random() * Math.PI * 2;
+      m.vx = Math.cos(d)*tgt; m.vy = Math.sin(d)*tgt;
+    }
+  } else {
+    const s = tgt / rms;
+    for (const m of mols) { m.vx *= s; m.vy *= s; }
+  }
+
+  // Rescale rotation toward temperature
+  const tgtW = (T / 100) * 0.06;
+  for (const m of mols) {
+    m.ω = m.ω * 0.75 + (Math.random() - 0.5) * tgtW;
+  }
+}
+
+// ─── Hydrogen bond detection ──────────────────────────────────────────────────
+function findHBonds() {
+  const bonds = [];
+  for (let i = 0; i < mols.length; i++) {
+    const ai = mols[i].atoms();
+    for (const hk of ['H1', 'H2']) {
+      const Hp = ai[hk];
+      for (let j = 0; j < mols.length; j++) {
+        if (i === j) continue;
+        const Op = mols[j].atoms().O;
+        const dx = Op.x - Hp.x, dy = Op.y - Hp.y;
+        const d  = Math.sqrt(dx*dx + dy*dy);
+        if (d < HB_MAX) {
+          bonds.push({ Hp, Op, alpha: (1 - d/HB_MAX) * 0.85 });
+        }
+      }
+    }
+  }
+  return bonds;
+}
+
+// ─── Rendering ────────────────────────────────────────────────────────────────
+function drawBackground() {
+  // Subtle temperature tint (slightly warmer hue at high T)
+  const w = T / 100;
+  const r = Math.round(3  + w*8);
+  const g = Math.round(7  + w*5);
+  const b = Math.round(15 + w*8);
+  ctx.fillStyle = `rgb(${r},${g},${b})`;
+  ctx.fillRect(0, 0, W, H);
+
+  // Grid
+  ctx.strokeStyle = 'rgba(25,55,110,0.18)';
+  ctx.lineWidth = 0.5;
+  for (let x = 0; x <= W; x += 40) {
+    ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,H); ctx.stroke();
+  }
+  for (let y = 0; y <= H; y += 40) {
+    ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke();
+  }
+}
+
+function drawHBonds(bonds) {
+  ctx.setLineDash([5, 5]);
+  ctx.lineWidth = 1.5;
+  for (const b of bonds) {
+    ctx.strokeStyle = `rgba(55,190,255,${b.alpha.toFixed(2)})`;
+    ctx.beginPath();
+    ctx.moveTo(b.Hp.x, b.Hp.y);
+    ctx.lineTo(b.Op.x, b.Op.y);
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+}
+
+// ─── Phase label ──────────────────────────────────────────────────────────────
+function phaseOf(t) {
+  if (t <= 20) return 'Ice  ·  Solid';
+  if (t <= 62) return 'Water  ·  Liquid';
+  return 'Steam  ·  Gas';
+}
+
+// ─── Initialisation ───────────────────────────────────────────────────────────
+function init(count) {
+  mols = [];
+  const cols = Math.ceil(Math.sqrt(count * W / H));
+  const rows = Math.ceil(count / cols);
+  const cw = (W - 2*WALL) / cols;
+  const ch = (H - 2*WALL) / rows;
+  let n = 0;
+  outer: for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      if (n++ >= count) break outer;
+      // Place in grid cell centres (no jitter to avoid initial overlaps)
+      const x = WALL + cw*(c + 0.5);
+      const y = WALL + ch*(r + 0.5);
+      mols.push(new Mol(x, y));
+    }
+  }
+}
+
+// ─── Main loop ────────────────────────────────────────────────────────────────
+function animate(ts) {
+  requestAnimationFrame(animate);
+
+  if (paused) { lastTs = 0; return; }
+
+  const dt = lastTs ? Math.min((ts - lastTs) / 16.67, 3) : 1;
+  lastTs = ts;
+  frame++;
+
+  // Sync molecule count
+  while (mols.length < N) {
+    mols.push(new Mol(
+      WALL + Math.random() * (W - 2*WALL),
+      WALL + Math.random() * (H - 2*WALL)
+    ));
+  }
+  while (mols.length > N) mols.pop();
+
+  // Integrate
+  for (const m of mols) m.step(dt);
+  collide();
+
+  // Thermostat every 48 frames (~0.8 s at 60 fps)
+  if (frame % 48 === 0) thermostat();
+
+  const bonds = findHBonds();
+
+  // Draw
+  drawBackground();
+  drawHBonds(bonds);
+  for (const m of mols) m.draw();
+
+  // Stats
+  document.getElementById('stats').textContent =
+    `H-bonds: ${bonds.length}  ·  Phase: ${phaseOf(T)}`;
+}
+
+// ─── Controls ─────────────────────────────────────────────────────────────────
+document.getElementById('sliderT').addEventListener('input', function () {
+  T = +this.value;
+  const p = phaseOf(T).split('·')[0].trim();
+  document.getElementById('lblT').textContent = `${p} · ${T}`;
+});
+
+document.getElementById('sliderN').addEventListener('input', function () {
+  N = +this.value;
+  document.getElementById('lblN').textContent = N;
+});
+
+document.getElementById('btnPause').addEventListener('click', function () {
+  paused = !paused;
+  this.textContent = paused ? 'Resume' : 'Pause';
+});
+
+// ─── Boot ─────────────────────────────────────────────────────────────────────
+init(N);
+requestAnimationFrame(animate);
+</script>
+</body>
+</html>
